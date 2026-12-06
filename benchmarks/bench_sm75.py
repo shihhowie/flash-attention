@@ -1,15 +1,17 @@
-"""SM75 benchmark check: FA2 varlen+paged-KV vs. pure-PyTorch fp32 reference.
+"""SM75 benchmark check: FA2 varlen+paged-KV vs. pyTorch XFormer.
 
-Covers the vLLM decode/spec-verify geometry (GQA, hdim 128, causal,
-bottom-right aligned mask, q_len 1..8, long contexts). Run on a Turing GPU:
+Covers the varlen prefill and decode on dim128
 
     CUDA_VISIBLE_DEVICES=<rtx8000> python tests/sm75_paged_numerics.py
 
-Imports vllm_flash_attn from the repo root, so the freshly built
-_vllm_fa2_C.abi3.so must be copied into ./vllm_flash_attn/ first.
+Since we are directly comparing two variants I created a dedicated wheel
+that has 2 precompiled .so files with different module names.
+Copied flash_attn_varlen_func from vllm_flash_attn/flash_attn_interface.py
+with some minor modification for special import.
 """
 import os
 import sys
+from typing import Optional, Union, Tuple, List
 
 import torch
 import torch.nn.functional as F
@@ -17,13 +19,11 @@ import torch.nn.functional as F
 from einops import rearrange
 from triton.testing import do_bench
 
-from flash_attn.cute.bench_utils import (
-    flops,
-    bandwidth_fwd_bytes
-)
-
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from vllm_flash_attn import flash_attn_varlen_func  # noqa: E402
+
+from vllm_flash_attn import _vllm_fa2_C  # noqa: F401
+from vllm_flash_attn import _vllm_fa2_C_v2  # noqa: F401
+
 
 torch.manual_seed(1234)
 dev = "cuda:0"
@@ -31,6 +31,159 @@ dev = "cuda:0"
 NUM_Q_HEADS, NUM_KV_HEADS, HEAD = 8, 2, 128
 BLOCK_SIZE = 16
 
+def maybe_contiguous(x):
+    return x.contiguous() if x is not None and x.stride(-1) != 1 else x
+
+def flash_attn_varlen_func(
+    q,
+    k,
+    v,
+    max_seqlen_q,
+    cu_seqlens_q,
+    max_seqlen_k,
+    cu_seqlens_k=None, # only used for non-paged prefill
+    seqused_k=None,
+    q_v=None,
+    dropout_p=0.0,
+    softmax_scale=None,
+    causal=False,
+    window_size: Optional[List[int]] = None,
+    softcap=0.0, # 0.0 means deactivated
+    alibi_slopes=None,
+    deterministic=False,
+    return_attn_probs=False,
+    block_table=None,
+    return_softmax_lse=False,
+    out=None,
+    # FA3 Only
+    scheduler_metadata=None,
+    q_descale=None,
+    k_descale=None,
+    v_descale=None,
+    num_splits: int = 0,
+    # Version selector
+    fa_version: int = 2,
+    s_aux=None,
+    cp_world_size=1,
+    cp_rank=0,
+    cp_tot_seqused_k=None,
+    variant="v1"
+):
+    
+    assert cu_seqlens_k is not None or seqused_k is not None, \
+        "cu_seqlens_k or seqused_k must be provided"
+    assert cu_seqlens_k is None or seqused_k is None, \
+        "cu_seqlens_k and seqused_k cannot be provided at the same time"
+    assert block_table is None or seqused_k is not None, \
+        "seqused_k must be provided if block_table is provided"
+    
+    if softmax_scale is None:
+        softmax_scale = q.shape[-1] ** (-0.5)
+    # custom op does not support non-tuple input
+    real_window_size: Tuple[int, int]
+    if window_size is None:
+        real_window_size = (-1, -1)
+    else:
+        assert len(window_size) == 2
+        real_window_size = (window_size[0], window_size[1])
+    q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
+    
+    dummy_cu_seqlens_k = torch.empty_like(cu_seqlens_q)
+    
+    if scheduler_metadata is not None and q_descale is not None \
+        and k_descale is not None and v_descale is not None:
+            raise NotImplementedError(
+                "FA2 does not support scheduler_metadata, q_descale, "
+                "k_descale, v_descale"
+            )
+    if s_aux is not None:
+        raise NotImplementedError("FA2 does not support s_aux")
+    if num_splits > 1:
+        raise NotImplementedError("FA2 does not support num_splits > 1")
+
+    if variant == "v1":
+        varlen_fwd = torch.ops._vllm_fa2_C.varlen_fwd
+    elif variant == "v2":
+        varlen_fwd = torch.ops._vllm_fa2_C_v2.varlen_fwd
+    out, softmax_lse = varlen_fwd(
+        q, k, v,
+        out,
+        cu_seqlens_q,
+        # cu_seqlens_k not used since we use seqused_k, but flash_api.cpp 
+        # still wants it so we pass all zeros
+        dummy_cu_seqlens_k if cu_seqlens_k is None else cu_seqlens_k,
+        seqused_k,
+        None,
+        block_table,
+        alibi_slopes,
+        max_seqlen_q,
+        max_seqlen_k,
+        dropout_p,
+        softmax_scale,
+        False,
+        causal,
+        real_window_size[0],
+        real_window_size[1],
+        softcap,
+        return_softmax_lse and dropout_p > 0,
+        num_splits,
+        None,
+    )
+    return (out, softmax_lse) if return_softmax_lse else out
+
+def flops(
+    batch,
+    nheads,
+    seqlen_q,
+    seqlen_k,
+    headdim,
+    headdim_v,
+    causal=False,
+    window_size=(None, None),
+    has_qv=False,
+):
+    if causal:
+        avg_seqlen = (max(0, seqlen_k - seqlen_q) + seqlen_k) / 2
+    else:
+        if window_size == (None, None):
+            avg_seqlen = seqlen_k
+        else:
+            row_idx = torch.arange(seqlen_q, device="cuda")
+            col_left = (
+                torch.maximum(row_idx + seqlen_k - seqlen_q - window_size[0], torch.tensor(0))
+                if window_size[0] is not None
+                else torch.zeros_like(row_idx)
+            )
+            col_right = (
+                torch.minimum(
+                    row_idx + seqlen_k - seqlen_q + window_size[1], torch.tensor(seqlen_k - 1)
+                )
+                if window_size[1] is not None
+                else torch.full_like(row_idx, seqlen_k - 1)
+            )
+            avg_seqlen = (col_right - col_left + 1).float().mean().item()
+    eff_headdim = headdim + headdim_v if has_qv else headdim
+    return batch * nheads * 2 * seqlen_q * avg_seqlen * (eff_headdim + headdim_v)
+
+def bandwidth_fwd_bytes(
+    batch,
+    nheads,
+    nheads_kv,
+    seqlen_q,
+    seqlen_k,
+    headdim,
+    headdim_v,
+    dtype_bytes=2,
+    has_qv=False,
+    shared_kv=False,
+):
+    """HBM traffic for one attention pass: read Q,K,V + write O."""
+    q = batch * nheads * seqlen_q * headdim
+    qv = batch * nheads * seqlen_q * headdim_v if has_qv else 0
+    k = batch * nheads_kv * seqlen_k * headdim
+    v = batch * nheads_kv * seqlen_k * headdim_v if not shared_kv else 0
+    o = batch * nheads * seqlen_q * headdim_v
+    return (q + qv + k + v + o) * dtype_bytes
 
 def xformer_attn(q, k, v, causal=False, softmax_scale=None):
     """xformer varlen attention"""
@@ -80,17 +233,17 @@ def varlen_fwd_ref(ctx, softmax_scale=None):
         return output
     return run
 
-def varlen_fwd(ctx):
+def varlen_fwd(ctx, variant="v1"):
     causal = ctx["causal"]
     window_size = (-1,-1)
     dropout_p = 0.0
     softcap = 0.0
 
     qu, ku, vu = ctx["q_unpad"], ctx["k_unpad"], ctx["v_unpad"]
-    csq, csk, sq, sk = ctx["cu_seqlens_q"], ctx["cu_seqlens_k"], ctx["seqlen_q"], ctx["seqlen_k"]
+    csq, csk, sq, sk = ctx["cu_seqlens_q"], ctx["cu_seqlens_k"], ctx["seqlen_q"], ctx["seqlen"]
+    # sk = None #
     def run():
-        output = flash_attn_varlen_func(qu, ku, vu, csq, csk, sq, sk, 
-            dropout_p, causal=causal, window_size=window_size, softcap=softcap)
+        output = flash_attn_varlen_func(qu, ku, vu, sq, csq, sk, csk, variant=variant)
         return output
     return run
 
@@ -102,7 +255,7 @@ def bench_varlen_fwd(batch_size, seqlen_q, seqlen, nheads, nheads_kv, headdim, h
     q = torch.randn(batch_size, seqlen_q, nheads, headdim, device=device, dtype=dtype, requires_grad=False)
     k = torch.randn(batch_size, seqlen, nheads_kv, headdim, device=device, dtype=dtype, requires_grad=False)
     v = torch.randn(batch_size, seqlen, nheads_kv, headdim_v, device=device, dtype=dtype, requires_grad=False)
-    q_unpad, k_unpad, v_unpad = [rearrange(x.detach(), "b s h d -> (b s) h d").requires_grad=False for x in [q,k,v]]
+    q_unpad, k_unpad, v_unpad = [rearrange(x.detach(), "b s h d -> (b s) h d").requires_grad_(False) for x in [q,k,v]]
     cu_seqlens_q = torch.arange(batch_size+1, device=device, dtype=torch.int32)*seqlen_q
     cu_seqlens_k = torch.arange(batch_size+1, device=device, dtype=torch.int32)*seqlen if page_size is None else None
 
@@ -114,13 +267,16 @@ def bench_varlen_fwd(batch_size, seqlen_q, seqlen, nheads, nheads_kv, headdim, h
         seqlen_q=seqlen_q, seqlen=seqlen
     )
 
-    fwd = varlen_fwd(ctx)
+    fwd = varlen_fwd(ctx, variant="v1")
+    fwd_v2 = varlen_fwd(ctx, variant="v2")
     fwd_ref = varlen_fwd_ref(ctx)
     ms = do_bench(fwd, warmup=5, rep=10)*1e-3
     cfg = (headdim, seqlen)
     time_f[cfg, "flash_attn"] = ms
     ms = do_bench(fwd_ref, warmup=5, rep=10)*1e-3
     time_f[cfg, "xformer"] = ms
+    ms = do_bench(fwd_v2, warmup=5, rep=10)*1e-3
+    time_f[cfg, "flash_attn_v2"] = ms
 
 def paged_varlen_fwd(batch_size, seqlen_q, seqlen, nheads, nheads_kv, headdim, headdim_v):
     
@@ -131,7 +287,7 @@ def paged_varlen_fwd(batch_size, seqlen_q, seqlen, nheads, nheads_kv, headdim, h
     q = torch.randn(batch_size, seqlen_q, nheads, headdim, device=device, dtype=dtype, requires_grad=False)
     k = torch.randn(batch_size, seqlen, nheads_kv, headdim, device=device, dtype=dtype, requires_grad=False)
     v = torch.randn(batch_size, seqlen, nheads_kv, headdim_v, device=device, dtype=dtype, requires_grad=False)
-    q_unpad, k_unpad, v_unpad = [rearrange(x.detach(), "b s h d -> (b s) h d").requires_grad=False for x in [q,k,v]]
+    q_unpad, k_unpad, v_unpad = [rearrange(x.detach(), "b s h d -> (b s) h d").requires_grad_(False) for x in [q,k,v]]
     cu_seqlens_q = torch.arange(batch_size+1, device=device, dtype=torch.int32)*seqlen_q
     cu_seqlens_k = torch.arange(batch_size+1, device=device, dtype=torch.int32)*seqlen if page_size is None else None
 
@@ -157,7 +313,7 @@ def paged_varlen_fwd(batch_size, seqlen_q, seqlen, nheads, nheads_kv, headdim, h
     time_f[cfg, "xformer"] = ms
 
 time_f = {}
-BACKENDS = ["flash_attn", "xformer"]
+BACKENDS = ["flash_attn", "flash_attn_v2", "xformer"]
 
 def main():
     seqlens = [512, 1024, 2048, 4096, 8192, 16384]
@@ -182,8 +338,29 @@ def main():
     configs = sorted(set(k[0] for k in time_f))
     for cfg in configs:
         headdim, seqlen = cfg
-        nbytes = bandwidth_fwd_bytes(batch_size, nheads, seqlen, headdim)
-        nFLOPS = flops(batch_size, nheads, seqlen, headdim, causal=causal)
+        nbytes = bandwidth_fwd_bytes(
+                batch_size,
+                nheads,
+                nheads_kv,
+                seqlen_q,
+                seqlen,
+                headdim,
+                headdim_v,
+                dtype_bytes=2,
+                has_qv=False,
+                shared_kv=False,
+            )
+        nFLOPS = flops(
+                batch_size,
+                nheads,
+                seqlen_q,
+                seqlen,
+                headdim,
+                headdim_v,
+                causal=causal,
+                window_size=(None, None),
+                has_qv=False,
+            )
         hdim_str = str(headdim)
         row = f"{hdim_str:>9} {str(seqlen):>6}"
         for b in BACKENDS:
@@ -194,70 +371,6 @@ def main():
             cell = f"{ms:.3f}/{tflops:.1f}"
             row += f" {cell:>16}"
         print(row)
-
-    # cap = torch.cuda.get_device_capability(0)
-    # print(f"device: {torch.cuda.get_device_name(0)} (sm{cap[0]}{cap[1]})")
-
-    # worst = 0.0
-    # for q_len, seq_lens in [(1, [3000, 5000]), (2, [3000, 5000]),
-    #                         (4, [3000, 5000]), (7, [1000, 31000]),
-    #                         (8, [128, 31000])]:
-    #     num_seqs = len(seq_lens)
-    #     max_blocks = (max(seq_lens) + BLOCK_SIZE - 1) // BLOCK_SIZE
-    #     num_blocks = sum((s + BLOCK_SIZE - 1) // BLOCK_SIZE
-    #                      for s in seq_lens) + 1
-
-    #     g = torch.Generator(device="cpu").manual_seed(42 + q_len)
-    #     q = torch.randn(q_len * num_seqs, NUM_Q_HEADS, HEAD,
-    #                     generator=g).half().to(dev)
-    #     k = torch.randn(num_blocks, BLOCK_SIZE, NUM_KV_HEADS, HEAD,
-    #                     generator=g).half().to(dev)
-    #     v = torch.randn(num_blocks, BLOCK_SIZE, NUM_KV_HEADS, HEAD,
-    #                     generator=g).half().to(dev)
-
-    #     cu_q = torch.tensor([0] + [q_len * (i + 1) for i in range(num_seqs)],
-    #                         dtype=torch.int32, device=dev)
-    #     seqused = torch.tensor(seq_lens, dtype=torch.int32, device=dev)
-    #     bt = torch.zeros(num_seqs, max_blocks, dtype=torch.int32, device=dev)
-    #     nxt = 1
-    #     for i, s in enumerate(seq_lens):
-    #         n = (s + BLOCK_SIZE - 1) // BLOCK_SIZE
-    #         bt[i, :n] = torch.arange(nxt, nxt + n, dtype=torch.int32)
-    #         nxt += n
-
-    #     scale = HEAD ** -0.5
-    #     out = flash_attn_varlen_func(
-    #         q, k, v,
-    #         max_seqlen_q=q_len,
-    #         cu_seqlens_q=cu_q,
-    #         max_seqlen_k=max(seq_lens),
-    #         seqused_k=seqused,
-    #         softmax_scale=scale,
-    #         causal=True,
-    #         block_table=bt,
-    #         fa_version=2,
-    #     )
-    #     torch.cuda.synchronize()
-
-    #     k_cpu, v_cpu = k.cpu(), v.cpu()
-    #     for i, s in enumerate(seq_lens):
-    #         n = (s + BLOCK_SIZE - 1) // BLOCK_SIZE
-    #         blocks = bt[i, :n].cpu().long()
-    #         k_seq = k_cpu[blocks].reshape(-1, NUM_KV_HEADS, HEAD)[:s]
-    #         v_seq = v_cpu[blocks].reshape(-1, NUM_KV_HEADS, HEAD)[:s]
-    #         q_seq = q[i * q_len:(i + 1) * q_len].cpu()
-    #         ref = ref_attention(q_seq, k_seq, v_seq, scale)
-    #         got = out[i * q_len:(i + 1) * q_len].cpu().float()
-    #         abse = (got - ref).abs().max().item()
-    #         rel = ((got - ref).abs() / (ref.abs() + 1e-2)).max().item()
-    #         worst = max(worst, abse)
-    #         print(f"q_len={q_len} seq={s:>6}: max abs err {abse:.2e}  "
-    #               f"max rel err {rel:.2e}")
-
-    # # fp16 inputs with fp32 accumulation: a few 1e-3 absolute is expected.
-    # print(f"worst abs: {worst:.2e} -> {'PASS' if worst < 5e-3 else 'FAIL'}")
-    # return 0 if worst < 5e-3 else 1
-
     
 
 
