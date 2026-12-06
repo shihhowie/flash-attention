@@ -318,7 +318,7 @@ BACKENDS = ["flash_attn", "flash_attn_v2", "xformer"]
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("headdim", type=int, default=128)
+    parser.add_argument("--headdim", type=int, default=128)
     return parser.parse_args()
 
 def main():
