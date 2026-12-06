@@ -12,6 +12,7 @@ with some minor modification for special import.
 import os
 import sys
 from typing import Optional, Union, Tuple, List
+import argparse 
 
 import torch
 import torch.nn.functional as F
@@ -315,11 +316,18 @@ def paged_varlen_fwd(batch_size, seqlen_q, seqlen, nheads, nheads_kv, headdim, h
 time_f = {}
 BACKENDS = ["flash_attn", "flash_attn_v2", "xformer"]
 
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("headdim", type=int, default=128)
+    return parser.parse_args()
+
 def main():
+    args = parse_args()
+
     seqlens = [512, 1024, 2048, 4096, 8192, 16384]
     batch_size = 4
     nheads = nheads_kv = 16
-    headdim = headdim_v = 128
+    headdim = headdim_v = args.headdim
     causal = False
 
     for seqlen in seqlens:
