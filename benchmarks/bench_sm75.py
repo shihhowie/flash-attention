@@ -242,76 +242,67 @@ def varlen_fwd(ctx, variant="v1"):
 
     qu, ku, vu = ctx["q_unpad"], ctx["k_unpad"], ctx["v_unpad"]
     csq, csk, sq, sk = ctx["cu_seqlens_q"], ctx["cu_seqlens_k"], ctx["seqlen_q"], ctx["seqlen"]
+    block_table = ctx.get("page_table", None)
     # sk = None #
     def run():
-        output = flash_attn_varlen_func(qu, ku, vu, sq, csq, sk, csk, variant=variant)
+        if block_table is not None:
+            k_paged, v_paged, seqused_k = ctx["k_paged"], ctx["v_paged"], ctx["seqused_k"]
+            output = flash_attn_varlen_func(qu, k_paged, v_paged, sq, csq, sk, seqused_k=seqused_k, 
+                                        variant=variant, block_table=block_table)
+        else:
+            output = flash_attn_varlen_func(qu, ku, vu, sq, csq, sk, cu_seqlens_k=csk, 
+                                        variant=variant, block_table=block_table)
         return output
     return run
 
-def bench_varlen_fwd(batch_size, seqlen_q, seqlen, nheads, nheads_kv, headdim, headdim_v):
+def prepare_ctx(batch_size, seqlen_q, seqlen, nheads, nheads_kv, headdim, headdim_v, 
+                causal=False, page_size=None):
     dtype = torch.float16
-    causal = False
     device = "cuda"
-    page_size = None 
     q = torch.randn(batch_size, seqlen_q, nheads, headdim, device=device, dtype=dtype, requires_grad=False)
     k = torch.randn(batch_size, seqlen, nheads_kv, headdim, device=device, dtype=dtype, requires_grad=False)
     v = torch.randn(batch_size, seqlen, nheads_kv, headdim_v, device=device, dtype=dtype, requires_grad=False)
     q_unpad, k_unpad, v_unpad = [rearrange(x.detach(), "b s h d -> (b s) h d").requires_grad_(False) for x in [q,k,v]]
     cu_seqlens_q = torch.arange(batch_size+1, device=device, dtype=torch.int32)*seqlen_q
-    cu_seqlens_k = torch.arange(batch_size+1, device=device, dtype=torch.int32)*seqlen if page_size is None else None
-
-    ctx = dict(
-        q=q, k=k, v=v, causal=causal,
-        headdim=headdim, headdim_v=headdim_v, dtype=dtype,
-        q_unpad=q_unpad, k_unpad=k_unpad, v_unpad=v_unpad,
-        cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
-        seqlen_q=seqlen_q, seqlen=seqlen
-    )
-
-    fwd = varlen_fwd(ctx, variant="v1")
-    fwd_v2 = varlen_fwd(ctx, variant="v2")
-    fwd_ref = varlen_fwd_ref(ctx)
-    ms = do_bench(fwd, warmup=5, rep=10)*1e-3
-    cfg = (headdim, seqlen)
-    time_f[cfg, "flash_attn"] = ms
-    ms = do_bench(fwd_ref, warmup=5, rep=10)*1e-3
-    time_f[cfg, "xformer"] = ms
-    ms = do_bench(fwd_v2, warmup=5, rep=10)*1e-3
-    time_f[cfg, "flash_attn_v2"] = ms
-
-def paged_varlen_fwd(batch_size, seqlen_q, seqlen, nheads, nheads_kv, headdim, headdim_v):
-    
-    dtype = torch.float16
-    causal = False
-    device = "cuda"
-    page_size = None 
-    q = torch.randn(batch_size, seqlen_q, nheads, headdim, device=device, dtype=dtype, requires_grad=False)
-    k = torch.randn(batch_size, seqlen, nheads_kv, headdim, device=device, dtype=dtype, requires_grad=False)
-    v = torch.randn(batch_size, seqlen, nheads_kv, headdim_v, device=device, dtype=dtype, requires_grad=False)
-    q_unpad, k_unpad, v_unpad = [rearrange(x.detach(), "b s h d -> (b s) h d").requires_grad_(False) for x in [q,k,v]]
-    cu_seqlens_q = torch.arange(batch_size+1, device=device, dtype=torch.int32)*seqlen_q
-    cu_seqlens_k = torch.arange(batch_size+1, device=device, dtype=torch.int32)*seqlen if page_size is None else None
-
-    num_seqs = batch_size
+    cu_seqlens_k = torch.arange(batch_size+1, device=device, dtype=torch.int32)*seqlen
+    seqused_k = torch.ones(batch_size, device=device, dtype=torch.int32)*seqlen
     max_blocks = (seqlen + BLOCK_SIZE - 1) // BLOCK_SIZE
     num_blocks = sum((seqlen + BLOCK_SIZE - 1) // BLOCK_SIZE
                      for s in range(batch_size)) + 1
-
+    page_table = None
+    k_paged = v_paged = None
+    if page_size is not None:
+        assert seqlen % page_size == 0
+        k_paged, v_paged = [rearrange(x, "b (n p) h d -> (b n) p h d", p=page_size) for x in [k, v]]
+        page_table = rearrange(torch.arange(batch_size * seqlen // page_size, device=device, 
+                                dtype=torch.int32), "(b s) -> b s", s=seqlen // page_size)
     ctx = dict(
         q=q, k=k, v=v, causal=causal,
         headdim=headdim, headdim_v=headdim_v, dtype=dtype,
         q_unpad=q_unpad, k_unpad=k_unpad, v_unpad=v_unpad,
         cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
-        seqlen_q=seqlen_q, seqlen=seqlen
+        seqlen_q=seqlen_q, seqlen=seqlen, device=device,
+        page_table=page_table, k_paged=k_paged, v_paged=v_paged, 
+        seqused_k=seqused_k
     )
 
-    fwd = varlen_fwd(ctx)
-    fwd_ref = varlen_fwd_ref(ctx)
+    return ctx
+
+
+def bench_varlen_fwd(ctx):
+    headdim, seqlen, causal = ctx["headdim"], ctx["seqlen"], ctx["causal"]
+    fwd = varlen_fwd(ctx, variant="v1")
+    fwd_v2 = varlen_fwd(ctx, variant="v2")
     ms = do_bench(fwd, warmup=5, rep=10)*1e-3
-    cfg = (headdim, seqlen)
+    cfg = (headdim, seqlen, causal)
     time_f[cfg, "flash_attn"] = ms
-    ms = do_bench(fwd_ref, warmup=5, rep=10)*1e-3
-    time_f[cfg, "xformer"] = ms
+    ms = do_bench(fwd_v2, warmup=5, rep=10)*1e-3
+    time_f[cfg, "flash_attn_v2"] = ms
+    if ctx["page_table"] is None:
+        fwd_ref = varlen_fwd_ref(ctx)
+        ms = do_bench(fwd_ref, warmup=5, rep=10)*1e-3
+        time_f[cfg, "xformer"] = ms
+
 
 time_f = {}
 BACKENDS = ["flash_attn", "flash_attn_v2", "xformer"]
@@ -319,6 +310,10 @@ BACKENDS = ["flash_attn", "flash_attn_v2", "xformer"]
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--headdim", type=int, default=128)
+    parser.add_argument("--page_size", type=int, default=None)
+    parser.add_argument("--causal", action='store_true')
+    parser.add_argument("--gqa", action='store_true')
+
     return parser.parse_args()
 
 def main():
@@ -327,15 +322,19 @@ def main():
     seqlens = [512, 1024, 2048, 4096, 8192, 16384]
     batch_size = 4
     nheads = nheads_kv = 16
+    if args.gqa:
+        nheads_kv = 4
     headdim = headdim_v = args.headdim
-    causal = False
-
+    causal = args.causal
+    page_size = args.page_size
     for seqlen in seqlens:
         seqlen_q = seqlen
-        bench_varlen_fwd(batch_size, seqlen_q, seqlen, nheads, nheads_kv, headdim, headdim_v)
+        ctx = prepare_ctx(batch_size, seqlen_q, seqlen, nheads, nheads_kv, 
+                            headdim, headdim_v, causal, page_size)
+        bench_varlen_fwd(ctx)
     
     col_label = "ms / TFLOPS"
-    header = f"{'hdim':>9} {'seqlen':>6}"
+    header = f"{'hdim':>9} {'seqlen':>6} {'causal':>6}"
     for b in BACKENDS:
         header += f" {b:>16}"
     print(f"\n{'=' * len(header)}")
@@ -345,7 +344,7 @@ def main():
     print("-" * len(header))
     configs = sorted(set(k[0] for k in time_f))
     for cfg in configs:
-        headdim, seqlen = cfg
+        headdim, seqlen, causal= cfg
         nbytes = bandwidth_fwd_bytes(
                 batch_size,
                 nheads,
@@ -370,12 +369,15 @@ def main():
                 has_qv=False,
             )
         hdim_str = str(headdim)
-        row = f"{hdim_str:>9} {str(seqlen):>6}"
+        row = f"{hdim_str:>9} {str(seqlen):>6} {str(causal):>6}"
         for b in BACKENDS:
-            t = time_f.get((cfg, b))
-            ms = t*1e3
-            tflops = nFLOPS / t * 1e-12
-            tbs = nbytes / t * 1e-12
+            if b == "xformer" and page_size is not None:
+                ms = 0
+                tflops = 0
+            else:
+                t = time_f.get((cfg, b))
+                ms = t*1e3
+                tflops = nFLOPS / t * 1e-12
             cell = f"{ms:.3f}/{tflops:.1f}"
             row += f" {cell:>16}"
         print(row)
